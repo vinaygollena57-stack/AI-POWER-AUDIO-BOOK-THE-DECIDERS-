@@ -1,0 +1,86 @@
+!pip install transformers torch gradio gTTS huggingface_hub --quiet
+
+import gradio as gr
+import torch
+from transformers import AutoTokenizer, AutoModelForCausalLM
+from huggingface_hub import login
+from gtts import gTTS
+import tempfile
+import os
+
+# If you have a HF token, login (uncomment & set your token)
+# login(token="YOUR_HF_TOKEN")
+
+# Try your desired model; fallback to GPT-2 if not available
+DESIRED_MODEL = "idm-3.3-2b-instruct"
+FALLBACK_MODEL = "gpt2"
+
+def load_model(model_name):
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(model_name)
+        model = AutoModelForCausalLM.from_pretrained(
+            model_name,
+            torch_dtype=torch.float16 if torch.cuda.is_available() else torch.float32
+        )
+        print(f"Loaded model {model_name}")
+        return tokenizer, model
+    except Exception as e:
+        print(f"Failed to load {model_name}: {e}")
+        print(f"Falling back to {FALLBACK_MODEL}")
+        tokenizer = AutoTokenizer.from_pretrained(FALLBACK_MODEL)
+        model = AutoModelForCausalLM.from_pretrained(FALLBACK_MODEL)
+        return tokenizer, model
+
+tokenizer, model = load_model(DESIRED_MODEL)
+device = "cuda" if torch.cuda.is_available() else "cpu"
+model = model.to(device)
+
+def rewrite_text(input_text, tone):
+    tone_prompts = {
+        "Neutral": "Rewrite the following text in a clear, neutral tone without changing its meaning:",
+        "Suspenseful": "Rewrite the following text to make it suspenseful and gripping, keeping the original meaning:",
+        "Inspiring": "Rewrite the following text to sound inspiring and motivating, preserving the meaning:",
+    }
+    prompt = f"{tone_prompts[tone]}\n\n{input_text.strip()}\n\nRewritten Text:"
+    inputs = tokenizer(prompt, return_tensors="pt").to(device)
+    with torch.no_grad():
+        outputs = model.generate(
+            **inputs,
+            max_new_tokens=200,
+            do_sample=True,
+            temperature=0.7,
+            top_p=0.9,
+            pad_token_id=tokenizer.eos_token_id
+        )
+    text = tokenizer.decode(outputs[0], skip_special_tokens=True)
+    # Only take after "Rewritten Text:"
+    return text.split("Rewritten Text:")[-1].strip()
+
+def synthesize_speech(text, lang="en"):
+    tts = gTTS(text=text, lang=lang)
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
+    tts.save(tmp.name)
+    return tmp.name
+
+def generate_audiobook(text, tone):
+    if not text.strip():
+        return "Please provide input text.", "", None
+    rewritten = rewrite_text(text, tone)
+    audio_path = synthesize_speech(rewritten)
+    return text, rewritten, audio_path
+
+with gr.Blocks() as demo:
+    gr.Markdown("# 🎧 EchoVerse - AI Audiobook Creator")
+    with gr.Row():
+        with gr.Column():
+            text_input = gr.Textbox(label="Input Text", lines=10, placeholder="Paste or type your text here...")
+            tone = gr.Radio(choices=["Neutral", "Suspenseful", "Inspiring"], label="Select Tone", value="Neutral")
+            btn = gr.Button("Generate Audiobook")
+        with gr.Column():
+            original_text = gr.Textbox(label="Original Text", lines=10)
+            rewritten_text = gr.Textbox(label="Rewritten Text", lines=10)
+            audio_output = gr.Audio(label="Audio Narration")
+
+    btn.click(fn=generate_audiobook, inputs=[text_input, tone], outputs=[original_text, rewritten_text, audio_output])
+
+demo.launch()
